@@ -272,6 +272,9 @@ function M.attach(buf)
   map("n", p .. "z", function()
     require("replstudio.plots").zoom()
   end, "Zoom plot")
+  map("n", p .. "D", function()
+    require("replstudio.plots").delete_all()
+  end, "Delete all plots")
   map("n", p .. "v", M.info, "Interpreter info")
 
   local ok, wk = pcall(require, "which-key")
@@ -289,7 +292,13 @@ local subcommands = {
   stop = M.quit,
   restart = M.restart,
   info = M.info,
-  plots = M.toggle_plots,
+  plots = function(args)
+    if args[1] == "clear" then
+      require("replstudio.plots").delete_all()
+    else
+      M.toggle_plots()
+    end
+  end,
   layout = function(args)
     require("replstudio.layout").set(args[1])
   end,
@@ -341,6 +350,8 @@ function M.complete(arglead, line)
     items[#items + 1] = "column"
   elseif words[2] == "layout" and n == 3 then
     items = { "studio", "side", "focus" }
+  elseif words[2] == "plots" and n == 3 then
+    items = { "clear" }
   elseif words[2] == "venv" and n == 3 then
     items = { "install", "add", "update", "rebuild" }
   elseif words[2] == "column" and n >= 3 then

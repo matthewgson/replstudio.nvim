@@ -53,11 +53,12 @@ Buffer-local in `r`, `python` and `quarto` buffers, under `<leader>i`.
 | `<leader>is` | Source file |
 | `<leader>ii` / `ix` / `iR` / `iq` | Interrupt / clear / restart / quit |
 | `<leader>iz` | Zoom plot |
+| `<leader>iD` | Delete all plots |
 | `<leader>iv` | Interpreter info |
 | `<leader>if` | Find a column by name (parquet files) |
 | `[p` / `]p` | Previous / next plot |
 
-In the plot pane: `h`/`l` browse, `o` open, `y` copy path, `s` save, `d` delete, `z` zoom, `q` hide.
+In the plot pane: `h`/`l` browse, `o` open, `y` copy path, `s` save, `d` delete, `D` delete all, `z` zoom, `q` hide, `?` list these keys.
 
 In a parquet file: `w`/`b` next/previous column, `K` full cell, `gg`/`G` first/last row (`{n}G` row n), `0`/`$` first/last column, `q` close. Only the part around the view is loaded, so `/` searches that part.
 
@@ -83,4 +84,4 @@ opts = {
 }
 ```
 
-Commands: `:ReplStudio start | stop | restart | info | plots | layout | venv | column <name>`
+Commands: `:ReplStudio start | stop | restart | info | plots [clear] | layout | venv | column <name>`

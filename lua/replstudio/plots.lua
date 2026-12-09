@@ -116,7 +116,8 @@ local function winbar()
     return
   end
   local p = list[idx]
-  vim.wo[win].winbar = p and ("%%#Title# plot %d/%d %%* %s"):format(idx, #list, p.label) or "%#Title# plots %*"
+  local head = p and ("%%#Title# plot %d/%d %%* %s"):format(idx, #list, p.label) or "%#Title# plots %*"
+  vim.wo[win].winbar = head .. "%=%#Comment#? keys %*"
 end
 
 local function set_lines(lines)
@@ -312,6 +313,35 @@ function M.delete()
   M.render()
 end
 
+--- Empty the history: every plot and its file.
+function M.delete_all()
+  for _, p in ipairs(list) do
+    vim.fn.delete(p.file)
+  end
+  list, by_key, idx = {}, {}, 0
+  if placement then
+    placement:close()
+    placement = nil
+  end
+  M.render()
+end
+
+--- The pane's keys: which-key's buffer-local popup, else a notification.
+local function show_keys()
+  local ok, wk = pcall(require, "which-key")
+  if ok then
+    return wk.show({ global = false })
+  end
+  local lines = {}
+  for _, m in ipairs(api.nvim_buf_get_keymap(0, "n")) do
+    if m.desc then
+      lines[#lines + 1] = ("%-3s %s"):format(m.lhs, m.desc)
+    end
+  end
+  table.sort(lines)
+  vim.notify(table.concat(lines, "\n"), vim.log.levels.INFO, { title = "replstudio plots" })
+end
+
 function M.zoom()
   local p = list[idx]
   if not p or not snacks() then
@@ -363,8 +393,10 @@ function new_buf()
   map("y", M.yank_path, "Copy plot path")
   map("s", M.save_as, "Save plot as")
   map("d", M.delete, "Delete plot")
+  map("D", M.delete_all, "Delete all plots")
   map("z", M.zoom, "Zoom plot")
   map("q", layout.hide_plots, "Hide plots")
+  map("?", show_keys, "Show keys")
   return b
 end
 
