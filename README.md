@@ -65,6 +65,9 @@ In a notebook: cells are `# %%` blocks, markdown and raw cells are `# ` comments
 
 Running a cell (`<S-Enter>`, or `<Enter>` from its first line) replaces its outputs with what the run prints, returns, displays, raises and plots, with the execution count; further `<Enter>`s in the same cell add to them. As in Jupyter a whole cell keeps only its last value, and a DataFrame keeps its HTML table. Plots are saved at notebook size (matplotlib, plotnine, base R, ggplot2). The notebook shows as modified until you `:w`; cells you did not run keep their saved outputs. `:ReplStudio outputs` hides or shows the outputs. If a file changed on disk since you opened it, `:w` refuses and `:w!` writes over it.
 
+![Running a notebook's cells in IPython, then saving the outputs](assets/notebook.gif)
+<sub>Each cell's output appears under it as it runs; `:w` writes them into `orders.ipynb`. [MP4](assets/notebook.mp4). Recorded with [VHS](https://github.com/charmbracelet/vhs) from [assets/demo/notebook.tape](assets/demo/notebook.tape), whose terminal can't show images, hence `[image/png]` for the plot.</sub>
+
 In a parquet file: `w`/`b` next/previous column, `K` full cell, `gg`/`G` first/last row (`{n}G` row n), `0`/`$` first/last column, `q` close. Only the part around the view is loaded, so `/` searches that part.
 
 ## Options (defaults)
