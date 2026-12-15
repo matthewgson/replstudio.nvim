@@ -29,7 +29,8 @@ def _read_size():
         _size_mtime = mtime
         try:
             w, h, dpi = (int(v) for v in open(path).read().split())
-            _size = (w, h, dpi)
+            if w > 0 and h > 0 and dpi > 0:
+                _size = (w, h, dpi)
         except (OSError, ValueError):
             pass
     return _size
@@ -58,7 +59,9 @@ def _write(fig, page, rev):
             os.unlink(tmp)
         except OSError:
             pass
-        sys.stderr.write("replstudio: could not save figure: %s\n" % e)
+        # To the terminal itself: not the user's output (a notebook records
+        # what goes to sys.stderr).
+        sys.__stderr__.write("replstudio: could not save figure: %s\n" % e)
     finally:
         fig.set_size_inches(old, forward=False)
 
@@ -146,4 +149,4 @@ def after_command(*_args, **_kwargs):
     try:
         flush()
     except Exception as e:
-        sys.stderr.write("replstudio: %s\n" % e)
+        sys.__stderr__.write("replstudio: %s\n" % e)

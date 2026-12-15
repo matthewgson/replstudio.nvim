@@ -93,7 +93,10 @@ function M.write_size()
   local cw, ch = 9, 18
   if snacks() then
     local t = Snacks.image.terminal.size()
-    cw, ch = t.cell_width, t.cell_height
+    -- Terminals that don't report pixel sizes give 0: keep the defaults.
+    if (t.cell_width or 0) > 0 and (t.cell_height or 0) > 0 then
+      cw, ch = t.cell_width, t.cell_height
+    end
   end
   local dpi = math.floor(72 * (cw / 8) * config.plot_scale + 0.5)
   local line = ("%d %d %d\n"):format(math.floor(cols * cw), math.floor(rows * ch), dpi)
