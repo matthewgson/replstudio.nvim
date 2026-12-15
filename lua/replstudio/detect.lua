@@ -96,10 +96,11 @@ end
 ---@param root string
 ---@return string
 function M.workdir(buf, root)
-  if vim.bo[buf].filetype ~= "quarto" or config.quarto.cwd == "root" then
+  local file = vim.api.nvim_buf_get_name(buf)
+  local document = vim.bo[buf].filetype == "quarto" or file:find("%.ipynb$") ~= nil
+  if not document or config.quarto.cwd == "root" then
     return root
   end
-  local file = vim.api.nvim_buf_get_name(buf)
   if file == "" then
     return root
   end

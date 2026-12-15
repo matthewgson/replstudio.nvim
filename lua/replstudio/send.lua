@@ -135,6 +135,7 @@ end
 ---@field lang "r"|"python"
 ---@field text string
 ---@field next_row integer|nil 0-based row to move the cursor to
+---@field row? integer 0-based first row of the code
 ---@field cell? boolean a whole cell/chunk (Python sends it per statement)
 
 local ft_lang = { r = "r", python = "python" }
@@ -185,6 +186,7 @@ function M.pick_statement(buf, row)
     lang = lang,
     text = table.concat(lines, "\n", srow + 1, erow + 1),
     next_row = next_row,
+    row = srow,
   }
 end
 
@@ -224,7 +226,18 @@ function M.pick_cell(buf, row)
     return nil
   end
   local srow, erow, next_row = M.cell(lines, row)
-  return { lang = lang, text = table.concat(lines, "\n", srow + 1, erow + 1), next_row = next_row, cell = true }
+  -- `# %% [markdown]` / `# %% [raw]`: prose, nothing to run.
+  local tag = srow > 0 and lines[srow]:match("^%s*#%s*%%%%%s*%[(%w+)%]")
+  if tag and ({ markdown = true, md = true, raw = true })[tag:lower()] then
+    return { lang = lang, text = "", next_row = next_row, cell = true, row = srow }
+  end
+  return {
+    lang = lang,
+    text = table.concat(lines, "\n", srow + 1, erow + 1),
+    next_row = next_row,
+    cell = true,
+    row = srow,
+  }
 end
 
 --- Top-level statements of a block of code, in order. Python only shows the

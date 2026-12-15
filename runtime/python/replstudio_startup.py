@@ -18,6 +18,7 @@ def _replstudio_init():
         os.chdir(wd)
 
     import replstudio_hook
+    import replstudio_nb
 
     try:
         ip = get_ipython()  # noqa: F821 (IPython builtin)
@@ -32,6 +33,8 @@ def _replstudio_init():
         ip.display_formatter.ipython_display_formatter.for_type_by_name(
             "plotnine.ggplot", "ggplot", replstudio_hook.show_ggplot
         )
+        # Outputs of code sent from a notebook cell, for the .ipynb.
+        replstudio_nb.install_ipython(ip)
         return
 
     # Plain REPL: str(sys.ps1) is evaluated before every prompt.
@@ -41,10 +44,12 @@ def _replstudio_init():
 
         def __str__(self):
             replstudio_hook.after_command()
+            replstudio_nb.plain_after_command()
             return str(self.inner)
 
     sys.ps1 = _Prompt(getattr(sys, "ps1", ">>> "))
-    sys.displayhook = replstudio_hook.displayhook(sys.displayhook)
+    sys.displayhook = replstudio_nb.plain_displayhook(replstudio_hook.displayhook(sys.displayhook))
+    replstudio_nb.install_plain()
 
 
 _replstudio_init()

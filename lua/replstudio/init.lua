@@ -64,12 +64,29 @@ end
 
 -- ── actions ─────────────────────────────────────────────────────────────────
 
+--- For code from a notebook: the cell it belongs to, so its outputs are
+--- recorded for the .ipynb. A fresh run when the code starts at the top of
+--- the cell (or is the whole cell); otherwise outputs add to the cell's.
+---@param buf integer
+---@param row integer 0-based first row of the code
+---@param whole boolean
+---@return {cell:string, start:boolean}|nil
+local function notebook_cell(buf, row, whole)
+  local ipynb = package.loaded["replstudio.ipynb"]
+  if not ipynb or not ipynb.is_notebook(buf) then
+    return nil
+  end
+  local token, first = ipynb.token(buf, row)
+  return token and { cell = token, start = whole or row <= first } or nil
+end
+
 ---@param pick replstudio.Pick|nil
 local function dispatch(pick)
   if not pick then
     return false
   end
   local send = require("replstudio.send")
+  local note = pick.row and notebook_cell(api.nvim_get_current_buf(), pick.row, pick.cell == true)
   local parts = { pick.text }
   if pick.cell and pick.lang == "python" then
     parts = send.split("python", pick.text)
@@ -82,8 +99,11 @@ local function dispatch(pick)
     return true -- an empty cell or chunk: just move on
   end
   with_session(pick.lang, function(s)
-    for _, part in ipairs(parts) do
-      require("replstudio.repl").send(s, send.normalize(part))
+    for i, part in ipairs(parts) do
+      -- A whole cell keeps only its last value, as in Jupyter (each
+      -- statement is sent alone, so the REPL shows them all).
+      local opts = note and { cell = note.cell, start = note.start and i == 1, quiet = pick.cell and i < #parts }
+      require("replstudio.repl").send(s, send.normalize(part), opts)
     end
   end)
   return true
@@ -110,8 +130,9 @@ function M.send_selection()
     return
   end
   local text = require("replstudio.send").normalize(table.concat(lines, "\n"))
+  local note = notebook_cell(api.nvim_get_current_buf(), math.min(from[2], to[2]) - 1, false)
   with_session(lang, function(s)
-    require("replstudio.repl").send(s, text)
+    require("replstudio.repl").send(s, text, note)
   end)
 end
 
@@ -130,7 +151,8 @@ function M.source_file()
   with_session(lang, function(s)
     local slash = require("replstudio.detect").slash
     local path = slash(api.nvim_buf_get_name(buf))
-    if vim.bo[buf].modified or path == "" then
+    -- A notebook's file is JSON: run what the buffer shows.
+    if vim.bo[buf].modified or path == "" or path:find("%.ipynb$") then
       path = slash(s.dir) .. (lang == "r" and "/source.R" or "/source.py")
       vim.fn.writefile(api.nvim_buf_get_lines(buf, 0, -1, false), path)
     end
@@ -301,6 +323,9 @@ local subcommands = {
   end,
   layout = function(args)
     require("replstudio.layout").set(args[1])
+  end,
+  outputs = function()
+    require("replstudio.ipynb").toggle_outputs()
   end,
   venv = function(args)
     local venv = require("replstudio.venv")

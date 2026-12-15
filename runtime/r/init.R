@@ -66,8 +66,133 @@ local({
     stop("replstudio: no working PNG device")
   }
 
+  # ── notebook outputs ────────────────────────────────────────────────────
+  # Commands sent from a notebook cell: what they print, message, raise and
+  # plot is recorded for the .ipynb. Neovim writes "<seq>\t<token>\t<flag>"
+  # to $REPLSTUDIO_DIR/cell before each command; records go to
+  # outputs.jsonl (format: runtime/python/replstudio_nb.py).
+  nb <- new.env(parent = emptyenv())
+  nb$seq <- ""
+  nb$token <- ""
+  nb$con <- NULL         # our split sink: console output, also to a file
+  nb$file <- file.path(dir, "r_stdout.txt")
+  nb$pos <- 0            # bytes of that file already recorded
+  nb$count <- 0L
+  nb$images <- 0L
+  nb$inside <- FALSE     # our own code is running: its conditions are not the user's
+
+  json_str <- function(s) {
+    s <- enc2utf8(paste(s, collapse = "\n"))
+    s <- gsub("\\", "\\\\", s, fixed = TRUE)
+    s <- gsub("\"", "\\\"", s, fixed = TRUE)
+    s <- gsub("\n", "\\n", s, fixed = TRUE)
+    s <- gsub("\r", "\\r", s, fixed = TRUE)
+    s <- gsub("\t", "\\t", s, fixed = TRUE)
+    s <- gsub("[\\x01-\\x1f]", "", s, perl = TRUE)
+    paste0("\"", s, "\"")
+  }
+  emit <- function(body) {
+    cat("{\"cell\": ", json_str(nb$token), ", ", body, "}\n",
+        file = file.path(dir, "outputs.jsonl"), append = TRUE, sep = "")
+  }
+  read_marker <- function() {
+    f <- file.path(dir, "cell")
+    m <- if (file.exists(f)) tryCatch(suppressWarnings(readLines(f, n = 1L, warn = FALSE)), error = function(e) character()) else character()
+    parts <- if (length(m)) strsplit(m, "\t", fixed = TRUE)[[1]] else character()
+    nb$token <- if (length(parts) >= 2L) parts[2] else ""
+    if (length(parts) >= 3L && !identical(parts[1], nb$seq)) {
+      nb$seq <- parts[1]
+      if (nzchar(nb$token) && identical(parts[3], "start")) emit("\"reset\": true")
+    }
+  }
+  arm <- function() {
+    if (!is.null(nb$con)) return(invisible())
+    nb$con <- file(nb$file, open = "w")
+    nb$pos <- 0
+    sink(nb$con, split = TRUE)
+    nb$depth <- sink.number()
+  }
+  disarm <- function() {
+    if (is.null(nb$con)) return(invisible())
+    if (sink.number() == nb$depth) sink()
+    try(close(nb$con), silent = TRUE)
+    nb$con <- NULL
+  }
+  # Console output since the last call.
+  take_stdout <- function() {
+    if (is.null(nb$con)) return("")
+    flush(nb$con)
+    size <- file.size(nb$file)
+    if (is.na(size) || size <= nb$pos) return("")
+    rc <- file(nb$file, "rb")
+    on.exit(close(rc))
+    seek(rc, nb$pos)
+    txt <- rawToChar(readBin(rc, "raw", size - nb$pos))
+    nb$pos <- size
+    txt
+  }
+  record_stdout <- function() {
+    txt <- take_stdout()
+    if (nzchar(txt) && nzchar(nb$token)) {
+      emit(paste0("\"output\": {\"output_type\": \"stream\", \"name\": \"stdout\", \"text\": ", json_str(txt), "}"))
+    }
+  }
+  record_stderr <- function(txt) {
+    if (nb$inside) return(invisible())
+    nb$inside <- TRUE
+    on.exit(nb$inside <- FALSE)
+    read_marker()
+    if (!nzchar(nb$token)) return(invisible())
+    record_stdout()
+    emit(paste0("\"output\": {\"output_type\": \"stream\", \"name\": \"stderr\", \"text\": ", json_str(txt), "}"))
+  }
+  # A plot, at a notebook's usual size, after the text printed before it.
+  record_plot <- function(p, page) {
+    read_marker()
+    if (!nzchar(nb$token)) return(invisible())
+    record_stdout()
+    nb$images <- nb$images + 1L
+    f <- file.path(dir, sprintf("nb_%04d.png", nb$images))
+    open_png(f, c(700, 500, 100))
+    ok <- tryCatch({ grDevices::replayPlot(p); TRUE }, error = function(e) FALSE)
+    grDevices::dev.off()
+    if (!ok) return(invisible())
+    emit(paste0(
+      "\"key\": \"plot", page, "\", \"output\": {\"output_type\": \"display_data\", \"metadata\": {}, ",
+      "\"data\": {\"image/png\": {\"file\": ", json_str(f), "}, \"text/plain\": \"plot without title\"}}"
+    ))
+  }
+
+  if (identical(Sys.getenv("REPLSTUDIO_NOTEBOOK"), "1")) arm()
+  if (exists("globalCallingHandlers", baseenv())) {
+    globalCallingHandlers(
+      message = function(m) record_stderr(conditionMessage(m)),
+      warning = function(w) record_stderr(paste0("Warning message:\n", conditionMessage(w), "\n"))
+    )
+  }
+  local({
+    prev <- getOption("error")
+    options(error = function() {
+      nb$inside <- TRUE
+      on.exit(nb$inside <- FALSE)
+      read_marker()
+      if (nzchar(nb$token)) {
+        record_stdout()
+        msg <- sub("\n+$", "", geterrmessage())
+        emit(paste0(
+          "\"output\": {\"output_type\": \"error\", \"ename\": \"Error\", \"evalue\": ",
+          json_str(sub("^Error[^:]*: *", "", msg)), ", \"traceback\": [", json_str(msg), "]}"
+        ))
+        # Task callbacks don't run after an error: count here.
+        nb$count <- nb$count + 1L
+        emit(paste0("\"count\": ", nb$count))
+      }
+      if (is.function(prev)) prev() else if (!is.null(prev)) eval(prev, globalenv())
+    })
+  })
+
   size <- function() {
-    v <- tryCatch(scan(file.path(dir, "size"), quiet = TRUE), error = function(e) NULL)
+    v <- tryCatch(suppressWarnings(scan(file.path(dir, "size"), quiet = TRUE)), error = function(e) NULL)
     if (length(v) == 3 && all(v > 0)) v else c(1000, 750, 144)
   }
 
@@ -92,7 +217,10 @@ local({
     tmp <- file.path(dir, paste0(".", name, ".tmp"))
     cur <- grDevices::dev.cur()
     st$busy <- TRUE
+    inside <- nb$inside
+    nb$inside <- TRUE
     on.exit({
+      nb$inside <- inside
       st$busy <- FALSE
       if (cur %in% grDevices::dev.list()) grDevices::dev.set(cur)
     })
@@ -100,6 +228,7 @@ local({
     ok <- tryCatch({ grDevices::replayPlot(p); TRUE }, error = function(e) FALSE)
     grDevices::dev.off()
     if (ok) file.rename(tmp, file.path(dir, paste0(name, ".png"))) else unlink(tmp)
+    if (ok) record_plot(p, st$page)
     invisible()
   }
 
@@ -144,4 +273,30 @@ local({
     if (ours()) try(render(), silent = TRUE)
     TRUE
   }, name = "replstudio"))
+
+  # After each command (and its plot): the rest of its console output, and a
+  # count, for a notebook cell. The first notebook command arms the capture
+  # if the session did not start from a notebook.
+  invisible(addTaskCallback(function(...) {
+    nb$inside <- TRUE
+    on.exit(nb$inside <- FALSE)
+    read_marker()
+    if (nzchar(nb$token)) {
+      try(record_stdout(), silent = TRUE)
+      nb$count <- nb$count + 1L
+      emit(paste0("\"count\": ", nb$count))
+      arm()
+    } else {
+      take_stdout()
+    }
+    if (!is.null(nb$con) && sink.number() < nb$depth) {
+      # Someone closed our sink: arm again when needed.
+      try(close(nb$con), silent = TRUE)
+      nb$con <- NULL
+    } else if (nb$pos > 1e6 && sink.number() == nb$depth) {
+      disarm()
+      arm()
+    }
+    TRUE
+  }, name = "replstudio-notebook"))
 })

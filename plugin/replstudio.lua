@@ -27,6 +27,30 @@ vim.api.nvim_create_autocmd("BufReadCmd", {
   end,
 })
 
+-- Notebooks open as `# %%` scripts and are written back as notebooks.
+vim.api.nvim_create_autocmd("BufReadCmd", {
+  group = group,
+  pattern = "*.ipynb",
+  callback = function(ev)
+    require("replstudio.ipynb").open(ev.buf)
+  end,
+})
+vim.api.nvim_create_autocmd("BufWriteCmd", {
+  group = group,
+  pattern = "*.ipynb",
+  callback = function(ev)
+    require("replstudio.ipynb").write(ev.buf, ev.match)
+  end,
+})
+vim.filetype.add({
+  extension = {
+    ipynb = function(_, buf)
+      local ipynb = package.loaded["replstudio.ipynb"]
+      return ipynb and ipynb.filetype(buf) or "json"
+    end,
+  },
+})
+
 vim.api.nvim_create_autocmd("VimLeavePre", {
   group = group,
   callback = function()
@@ -45,7 +69,7 @@ vim.api.nvim_create_user_command("ReplStudio", function(cmd)
   require("replstudio").command(cmd.args)
 end, {
   nargs = "*",
-  desc = "replstudio: start | stop | restart | info | plots | layout [mode] | venv … | column [name]",
+  desc = "replstudio: start | stop | restart | info | plots | layout [mode] | venv … | column [name] | outputs",
   complete = function(arglead, line)
     return require("replstudio").complete(arglead, line)
   end,

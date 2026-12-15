@@ -50,10 +50,18 @@ local cache_root = vim.fn.stdpath("cache") .. "/replstudio"
 ---@field watcher? uv.uv_fs_event_t
 ---@field alive boolean
 ---@field stopping? boolean we asked it to exit
+---@field mark? string notebook cell marker last written (token, value flag)
+---@field mark_seq? integer
+---@field out_pos? integer bytes of outputs.jsonl read
+---@field out_tail? string a record line not complete yet
 
 ---@class replstudio.Item
 ---@field code? string a statement or block, wire format chosen by kind
 ---@field line? string R: one line of a block
+---@field file? string R: a block sent through source()
+---@field cell? string notebook cell the code comes from (outputs recorded)
+---@field start? boolean first code of a fresh run of that cell
+---@field quiet? boolean its value is not recorded (not the cell's last)
 
 ---@type table<string, replstudio.Session>
 M.sessions = {}
@@ -324,6 +332,27 @@ local function queue_r(s, text)
   end
 end
 
+--- Tell the interpreter which notebook cell the next command comes from:
+--- its hooks read $REPLSTUDIO_DIR/cell ("<seq>\t<token>\t<start|more>\t<1|0>",
+--- the last field: record the command's value) to record outputs for that
+--- cell. Written only when it changes; the command goes out after, so the
+--- interpreter is idle while it is written.
+---@param s replstudio.Session
+---@param item replstudio.Item
+local function mark(s, item)
+  local token = item.cell or ""
+  local key = token .. (item.quiet and "\t0" or "\t1")
+  if not item.start and key == (s.mark or "\t1") then
+    return
+  end
+  s.mark, s.mark_seq = key, (s.mark_seq or 0) + 1
+  local f = io.open(s.dir .. "/cell", "w")
+  if f then
+    f:write(("%d\t%s\t%s\t%s\n"):format(s.mark_seq, token, item.start and "start" or "more", item.quiet and 0 or 1))
+    f:close()
+  end
+end
+
 ---@param s replstudio.Session
 function pump(s)
   if s.writing or not s.ready or s.busy or not s.alive then
@@ -333,6 +362,7 @@ function pump(s)
   if not item then
     return
   end
+  mark(s, item)
   if item.line then
     return submit(s, item.line .. "\r")
   elseif item.file then
@@ -386,7 +416,15 @@ local function watch(s)
   end
   s.watcher = w
   w:start(s.dir, {}, function(err, name)
-    if err or not name or not name:match("^%d+_%d+%.png$") then
+    if err or not name then
+      return
+    end
+    if name == "outputs.jsonl" then
+      return vim.schedule(function()
+        M._read_records(s)
+      end)
+    end
+    if not name:match("^%d+_%d+%.png$") then
       return
     end
     vim.schedule(function()
@@ -395,6 +433,35 @@ local function watch(s)
       end
     end)
   end)
+end
+
+--- New lines of outputs.jsonl (notebook outputs from the interpreter hooks).
+---@param s replstudio.Session
+function M._read_records(s)
+  local f = io.open(s.dir .. "/outputs.jsonl", "rb")
+  if not f then
+    return
+  end
+  f:seek("set", s.out_pos or 0)
+  local data = f:read("*a")
+  f:close()
+  if not data or data == "" then
+    return
+  end
+  s.out_pos = (s.out_pos or 0) + #data
+  data = (s.out_tail or "") .. data
+  local recs, rest = {}, 1
+  for line, stop in data:gmatch("([^\n]*)\n()") do
+    rest = stop
+    local ok, rec = pcall(vim.json.decode, line)
+    if ok and type(rec) == "table" then
+      recs[#recs + 1] = rec
+    end
+  end
+  s.out_tail = data:sub(rest)
+  if #recs > 0 then
+    require("replstudio.ipynb").on_records(recs)
+  end
 end
 
 ---@param s replstudio.Session
@@ -429,6 +496,11 @@ local function hook_env(lang, s, spec)
   end
   if spec.path and #spec.path > 0 then
     env.PATH = table.concat(spec.path, sep) .. sep .. (vim.env.PATH or "")
+  end
+  -- Started for a notebook: R captures console output from the first command.
+  local ipynb = package.loaded["replstudio.ipynb"]
+  if ipynb and ipynb.is_notebook(vim.api.nvim_get_current_buf()) then
+    env.REPLSTUDIO_NOTEBOOK = "1"
   end
   if lang == "r" then
     env.R_PROFILE_USER = M.runtime .. "/r/init.R"
@@ -596,11 +668,19 @@ end
 --- Queue code for a session.
 ---@param s replstudio.Session
 ---@param text string
-function M.send(s, text)
+---@param opts? {cell?:string, start?:boolean, quiet?:boolean} notebook cell it comes from
+function M.send(s, text, opts)
+  local first = #s.queue + 1
   if s.spec.kind == "R" then
     queue_r(s, text)
   else
     s.queue[#s.queue + 1] = { code = text }
+  end
+  if opts and opts.cell then
+    for i = first, #s.queue do
+      s.queue[i].cell, s.queue[i].quiet = opts.cell, opts.quiet or nil
+    end
+    s.queue[first].start = opts.start or nil
   end
   pump(s)
   if s.busy and #s.queue > 0 then

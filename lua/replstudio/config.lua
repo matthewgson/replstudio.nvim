@@ -25,8 +25,8 @@ M.defaults = {
   --- Multiplier on the auto-detected plot DPI (bigger text and lines).
   plot_scale = 1.0,
   quarto = {
-    --- Working directory for code sent from a .qmd:
-    ---   "file"  the document's folder, like `quarto render` (a project's
+    --- Working directory for code sent from a .qmd or .ipynb:
+    ---   "file"  the document's folder, like `quarto render` and Jupyter (a project's
     ---           `execute-dir: project` in _quarto.yml is honoured)
     ---   "root"  the project root, like scripts
     cwd = "file",
@@ -52,6 +52,12 @@ M.defaults = {
     rows = "auto",
     --- Widest a column gets, in screen cells; longer values end in "…".
     max_width = 32,
+  },
+  ipynb = {
+    --- Show saved cell outputs under each code cell.
+    outputs = true,
+    --- Most lines of output shown per cell.
+    output_lines = 10,
   },
   debug = false,
 }

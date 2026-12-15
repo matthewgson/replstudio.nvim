@@ -76,6 +76,9 @@ def save_figure(fig, num=None):
         entry[1] += 1
     _write(fig, entry[0], entry[1])
     entry[3] = _size
+    nb = sys.modules.get("replstudio_nb")
+    if nb is not None:
+        nb.figure(fig, entry[0])
     # savefig() restores the figure's dpi afterwards, which marks it stale
     # again; it is clean as far as the pane is concerned.
     fig.stale = False
