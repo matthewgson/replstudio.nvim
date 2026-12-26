@@ -5,7 +5,7 @@
 --- rows around the view, and up to BAND columns. Moving near an edge
 --- of the window fetches the next chunk in the background and drops chunks far
 --- behind, so any file behaves like a small one. Parquet stores columns
---- separately and DuckDB skips whole row groups for `OFFSET`, so a fetch costs
+--- separately and Polars skips whole row groups for `OFFSET`, so a fetch costs
 --- about the same anywhere in any file. A file that fits in the window is read
 --- once and never again.
 ---
@@ -35,19 +35,9 @@ local SPAN = 3
 -- Characters read per cell: far more than a column shows, and it keeps long
 -- text (JSON, documents) from flooding a fetch. K reads the rest on demand.
 local CELL_CHARS = 256
+-- The same for binary, read as byte values ("255 0 17"): at least 256 bytes.
+local BYTES_CHARS = 1024
 
---- Cells as text, with the output's own field/record separators (\31, \30)
---- shown as ␟ ␞, so a value holding them cannot shift the rows.
----@param cols string a COLUMNS(...) expression
----@param full? boolean whole values; else cut to CELL_CHARS
----@return string
-local function as_text(cols, full)
-  local e = ("%s::VARCHAR"):format(cols)
-  if not full then
-    e = ("left(%s, %d)"):format(e, CELL_CHARS) -- cut first: less to translate
-  end
-  return ("translate(%s, chr(30) || chr(31), '␞␟')"):format(e)
-end
 -- Fetch when fewer than this many chunks of rows (plus a screen), or
 -- screens of columns, remain past the view.
 local PREFETCH = 1
@@ -58,9 +48,15 @@ local ns = api.nvim_create_namespace("replstudio.parquet")
 local ns_null = api.nvim_create_namespace("replstudio.parquet.null")
 local group = api.nvim_create_augroup("replstudio.parquet", { clear = true })
 
+---@class replstudio.ParquetColumn
+---@field name string
+---@field type string as shown in the header
+---@field kind string colour and alignment: num, str, time, bool, nested, other
+---@field read string how its values are selected, see M._read
+
 ---@class replstudio.ParquetView
 ---@field path string
----@field cols { name: string, type: string, kind: string }[] every column
+---@field cols replstudio.ParquetColumn[] every column
 ---@field heads table[] cleaned { name, width, type, width } per column
 ---@field right boolean[] right-align the column (numbers)
 ---@field total integer rows in the file
@@ -115,21 +111,32 @@ local kind_hl = {
   other = "ReplStudioParquetOther",
 }
 
----@param t string DuckDB type, e.g. "BIGINT", "DECIMAL(18,2)", "VARCHAR[]"
+---@param t string Polars SQL type, e.g. "BIGINT", "DECIMAL(18,2)", "VARCHAR[]"
 ---@return string
 function M._kind(t)
-  if t:find("%]$") or t:find("^STRUCT") or t:find("^MAP") or t:find("^UNION") then
+  if t:find("%]$") or t:find("^STRUCT") or t:find("^MAP") then
     return "nested"
-  elseif t:find("^DECIMAL") or t == "FLOAT" or t == "DOUBLE" or (t:find("INT") and t ~= "INTERVAL") then
+  elseif t:find("^INTERVAL") or t:find("^DATE") or t:find("^TIME") then
+    return "time"
+  elseif t:find("^DECIMAL") or t:find("^DOUBLE") or t:find("^FLOAT") or t == "REAL" or t:find("INT") then
     return "num"
   elseif t == "BOOLEAN" then
     return "bool"
-  elseif t:find("^DATE") or t:find("^TIME") or t == "INTERVAL" then
-    return "time"
-  elseif t == "VARCHAR" or t == "BLOB" or t == "UUID" or t:find("^ENUM") then
+  elseif t == "VARCHAR" or t == "BYTEA" or t == "CATEGORICAL" or t:find("^ENUM") then
     return "str"
   end
   return "other"
+end
+
+--- A type as the header shows it: lowercase, and the long names shortened so
+--- they do not set the width of a column.
+---@param t string
+---@return string
+function M._type_label(t)
+  if t:find("^DATETIME64") or t:find("^TIMESTAMP.* WITH TIME ZONE$") then
+    return "timestamptz"
+  end
+  return (t:lower():gsub("double precision", "double"):gsub("bytea", "blob"))
 end
 
 -- ── cell text ───────────────────────────────────────────────────────────────
@@ -344,7 +351,7 @@ function M._layout(view)
   return lines, marks
 end
 
--- ── duckdb ──────────────────────────────────────────────────────────────────
+-- ── polars ──────────────────────────────────────────────────────────────────
 
 ---@param s string
 ---@return string
@@ -352,7 +359,7 @@ local function quote(s)
   return "'" .. s:gsub("'", "''") .. "'"
 end
 
---- A file path as a SQL literal; [ * ? are escaped so DuckDB does not read
+--- A file path as a SQL literal; [ * ? are escaped so Polars does not read
 --- the path as a glob and open a different file.
 ---@param path string
 ---@return string
@@ -371,121 +378,266 @@ function M._chunk(ncol)
   return math.max(MIN_ROWS, math.min(MAX_ROWS, math.floor(CELLS / math.max(math.min(ncol, BAND), 1))))
 end
 
---- Row count, schema, and the first `limit` rows of the first OPEN_COLS
---- columns. `limit` "auto" sizes it from the column count in the same query.
---- The schema is read once into a temp table: reading it costs ~15 ms a time
---- on a file with thousands of columns.
+--- Row count and schema.
 ---@param path string
----@param limit integer|string
 ---@return string
-function M._sql(path, limit)
+function M._schema_sql(path)
   local f = quote_path(path)
-  local n = type(limit) == "number" and tostring(limit)
-    or ("(SELECT greatest(%d, least(%d, %d // least(greatest(count(*), 1), %d))) FROM schema)"):format(
-      MIN_ROWS,
-      MAX_ROWS,
-      CELLS,
-      BAND
-    )
-  return table.concat({
-    "SET parquet_metadata_cache = true;",
-    ("CREATE TEMP TABLE schema AS SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM %s);"):format(f),
-    ("SELECT count(*), (SELECT count(*) FROM schema) FROM %s;"):format(f),
-    "SELECT * FROM schema;",
-    ("SET VARIABLE replstudio_cols = (SELECT list(column_name)[1:%d] FROM schema);"):format(OPEN_COLS),
-    ("SELECT %s FROM %s LIMIT %s;"):format(as_text("COLUMNS(getvariable('replstudio_cols'))"), f, n),
-  }, "\n")
+  return ("SELECT count(*) AS n FROM %s;\nDESCRIBE %s;"):format(f, f)
 end
 
---- `limit` rows after the first `offset`, of the named columns, each cell
---- cut to CELL_CHARS characters (`full`: whole values).
+--- A Parquet INTERVAL, as Polars describes it with POLARS_IMPORT_INTERVAL_AS_STRUCT.
+local INTERVAL = "months INTEGER, days INTEGER, nanoseconds INTERVAL(9)"
+
+--- How to select a column of SQL type `t`:
+---   raw       as is: numbers, dates, and nested values as JSON
+---   text      cut to CELL_CHARS
+---   float     as text: JSON has no NaN or infinity
+---   list      a list of plain values, joined, so a long one can be cut
+---   bytes     as byte values: JSON has no binary, and it need not be text
+---   binary    nested binary: a placeholder, Polars cannot write it
+---   interval  a Parquet INTERVAL: a placeholder, Polars cannot read it
+---@param t string
+---@return string
+function M._read(t)
+  if t:find(INTERVAL, 1, true) then
+    return "interval"
+  elseif t == "BYTEA" then
+    return "bytes"
+  elseif t == "VARCHAR" then
+    return "text"
+  elseif t:find("^DOUBLE[^%[]*$") or t:find("^FLOAT[^%[]*$") or t == "REAL" then
+    return "float"
+  elseif M._kind(t) ~= "nested" then
+    return "raw"
+  elseif t:find("BYTEA", 1, true) or t:find("^array%[.*binary") then
+    return "binary"
+  end
+  local item = t:match("^(.*)%[%]$")
+  if item then
+    local kind = M._kind(item)
+    return kind ~= "nested" and kind ~= "other" and not item:find("^INTERVAL") and "list" or "raw"
+  end
+  -- Fixed-size lists are described with Polars' own type names.
+  return t:find("^array%[[fiu]%d+, %d+%]$") and "list" or "raw"
+end
+
+---@param c replstudio.ParquetColumn
+---@param full? boolean whole values; else cut to about CELL_CHARS
+---@return string
+local function select_expr(c, full)
+  local col = '"' .. c.name:gsub('"', '""') .. '"'
+  local function cut(e, n)
+    return full and e or ("LEFT(%s, %d)"):format(e, n)
+  end
+  if c.read == "text" then
+    return cut(col, CELL_CHARS)
+  elseif c.read == "float" then
+    return ("CAST(%s AS VARCHAR)"):format(col)
+  elseif c.read == "list" then
+    return cut(("'[' || ARRAY_TO_STRING(%s, ', ', 'NULL') || ']'"):format(col), CELL_CHARS)
+  elseif c.read == "bytes" then
+    return cut(("ARRAY_TO_STRING(CAST(%s AS UTINYINT[]), ' ')"):format(col), BYTES_CHARS)
+  elseif c.read == "binary" then
+    return ("CASE WHEN %s IS NULL THEN NULL ELSE '<binary>' END"):format(col)
+  elseif c.read == "interval" then
+    return "'<interval>'"
+  end
+  return col
+end
+
+--- `limit` rows after the first `offset`, of columns `cols`, long cells cut
+--- (`full`: whole values). Columns are named 1, 2, …: M._row reads by position.
 ---@param path string
----@param names string[]
+---@param cols replstudio.ParquetColumn[]
 ---@param limit integer
 ---@param offset integer
 ---@param full? boolean
 ---@return string
-function M._tile_sql(path, names, limit, offset, full)
-  local cols = ("COLUMNS([%s])"):format(table.concat(vim.tbl_map(quote, names), ", "))
-  return ("SELECT %s FROM %s LIMIT %d OFFSET %d;"):format(as_text(cols, full), quote_path(path), limit, offset)
+function M._tile_sql(path, cols, limit, offset, full)
+  local list = {}
+  for i, c in ipairs(cols) do
+    list[i] = ('%s AS "%d"'):format(select_expr(c, full), i)
+  end
+  return ("SELECT %s FROM %s LIMIT %d OFFSET %d;"):format(table.concat(list, ", "), quote_path(path), limit, offset)
 end
 
---- Split on a one-byte separator; several times faster than vim.split.
----@param str string
----@param sep string
----@return string[]
-local function split(str, sep)
-  local t, n, i = {}, 0, 1
+--- Position of the quote closing the JSON string that opens at `i`.
+---@param s string
+---@param i integer
+---@return integer
+local function string_end(s, i)
+  i = i + 1
   while true do
-    local j = str:find(sep, i, true)
-    n = n + 1
-    if not j then
-      t[n] = str:sub(i)
-      return t
+    local j = s:find('["\\]', i) or error("polars: cut-off JSON")
+    if s:byte(j) == 34 then
+      return j
     end
-    t[n] = str:sub(i, j - 1)
+    i = j + 2
+  end
+end
+
+--- Position of the bracket closing the JSON list or object that opens at `i`.
+---@param s string
+---@param i integer
+---@return integer
+local function nested_end(s, i)
+  local depth = 0
+  while true do
+    local j = s:find('["%[%]{}]', i) or error("polars: cut-off JSON")
+    local b = s:byte(j)
+    if b == 34 then
+      j = string_end(s, j)
+    elseif b == 91 or b == 123 then
+      depth = depth + 1
+    else
+      depth = depth - 1
+      if depth == 0 then
+        return j
+      end
+    end
     i = j + 1
   end
 end
 
----@param records string[]
----@param from integer
----@return string[][]
-local function split_rows(records, from)
-  local rows = {}
-  for i = from, #records do
-    rows[#rows + 1] = split(records[i], "\31")
+---@param s string
+---@return boolean valid UTF-8 without control characters other than whitespace
+local function is_text(s)
+  if s:find("[%z\1-\8\14-\31\127]") then
+    return false
   end
-  return rows
+  local i = s:find("[\128-\255]")
+  while i do
+    local _, e = s:find("^[\194-\223][\128-\191]", i)
+    if not e then
+      _, e = s:find("^[\224-\239][\128-\191][\128-\191]", i)
+    end
+    if not e then
+      _, e = s:find("^[\240-\244][\128-\191][\128-\191][\128-\191]", i)
+    end
+    if not e then
+      return false
+    end
+    i = s:find("[\128-\255]", e + 1)
+  end
+  return true
 end
 
+--- A binary value from its byte values ("104 105"): the text it holds, else hex.
+---@param v string
+---@param full? boolean
+---@return string
+function M._bytes(v, full)
+  local was_cut = not full and #v >= BYTES_CHARS
+  if was_cut then
+    v = v:gsub("%d*$", "") -- the last number may be cut
+  end
+  local s = v:gsub("(%d+) ?", function(d)
+    return string.char(tonumber(d))
+  end)
+  local text = was_cut and s:gsub("[\194-\244][\128-\191]*$", "") or s
+  if is_text(text) then
+    return text
+  end
+  return "0x" .. s:gsub(".", function(c)
+    return ("%02x"):format(c:byte())
+  end)
+end
+
+--- One line of `polars --format ndjson` as values in column order. Read by
+--- hand rather than decoded: decoding rounds large integers and loses the
+--- order of struct fields, and nested values are shown as the JSON they are.
+---@param line string
+---@param cols replstudio.ParquetColumn[]
+---@param full? boolean
+---@return string[]
+function M._row(line, cols, full)
+  local row, i = {}, 2
+  for k, c in ipairs(cols) do
+    local _, e = line:find('^"%d+":', i)
+    i = (e or error("polars: unexpected output")) + 1
+    local b, v = line:byte(i), nil
+    if b == 34 then
+      e = string_end(line, i)
+      v = line:sub(i + 1, e - 1)
+      if v:find("\\", 1, true) then
+        v = vim.json.decode(line:sub(i, e))
+      end
+      if c.read == "bytes" then
+        v = M._bytes(v, full)
+      end
+    elseif b == 91 or b == 123 then
+      e = nested_end(line, i)
+      v = line:sub(i, e)
+      if not full and #v > CELL_CHARS then
+        v = vim.fn.strcharpart(v, 0, CELL_CHARS)
+      end
+    else
+      e = (line:find("[,}]", i) or error("polars: cut-off JSON")) - 1
+      v = line:sub(i, e)
+      if v == "null" then
+        v = NULL
+      end
+    end
+    row[k] = v
+    i = e + 2
+  end
+  return row
+end
+
+--- Split on newlines; several times faster than vim.split.
 ---@param out string
 ---@return string[]
-local function split_records(out)
-  local records = split(out, "\30")
-  if records[#records] == "" then
-    records[#records] = nil
+local function split_lines(out)
+  local t, n, i = {}, 0, 1
+  while true do
+    local j = out:find("\n", i, true)
+    if not j then
+      if i <= #out then
+        t[n + 1] = out:sub(i)
+      end
+      return t
+    end
+    n = n + 1
+    t[n] = out:sub(i, j - 1)
+    i = j + 1
   end
-  return records
 end
 
---- Parse `duckdb -list` output (fields \31, records \30, NULL \1).
+--- Parse the output of M._schema_sql.
 ---@param out string
----@return { total: integer, cols: table[], rows: string[][] }|nil
-function M._parse(out)
-  local records = split_records(out)
-  local head = split(records[1] or "", "\31")
-  local total, ncol = tonumber(head[1]), tonumber(head[2])
-  if not total or not ncol then
+---@return { total: integer, cols: replstudio.ParquetColumn[], rows: string[][] }|nil
+function M._schema(out)
+  local lines = split_lines(out)
+  local total = tonumber((lines[1] or ""):match('^{"n":(%d+)}$'))
+  if not total then
     return nil
   end
   local cols = {}
-  for i = 2, ncol + 1 do
-    local f = split(records[i], "\31")
-    cols[#cols + 1] = { name = f[1], type = f[2]:lower(), kind = M._kind(f[2]) }
+  for i = 2, #lines do
+    local ok, d = pcall(vim.json.decode, lines[i])
+    if not ok or type(d) ~= "table" or type(d.column_name) ~= "string" or type(d.column_type) ~= "string" then
+      return nil
+    end
+    local t = d.column_type
+    if t == "STRUCT<" .. INTERVAL .. ">" then
+      cols[#cols + 1] = { name = d.column_name, type = "interval", kind = "time", read = "interval" }
+    else
+      cols[#cols + 1] = { name = d.column_name, type = M._type_label(t), kind = M._kind(t), read = M._read(t) }
+    end
   end
-  return { total = total, cols = cols, rows = split_rows(records, ncol + 2) }
+  return { total = total, cols = cols, rows = {} }
 end
 
+--- Run `sql`, then `cb` on the main loop.
 ---@param sql string
----@return string[]
-local function duckdb(sql)
-  return {
-    "duckdb",
-    "-init",
-    vim.fn.has("win32") == 1 and "NUL" or "/dev/null", -- skip ~/.duckdbrc
-    "-batch",
-    "-noheader",
-    "-list",
-    "-separator",
-    "\31",
-    "-newline",
-    "\30",
-    "-nullvalue",
-    NULL,
-    "-c",
-    sql,
-  }
+---@param cb fun(r: vim.SystemCompleted)
+local function polars(sql, cb)
+  vim.system({ "polars", "--read-only", "--format", "ndjson", "-c", sql }, {
+    text = true,
+    -- Without it a file with a Parquet INTERVAL column does not open at all.
+    env = { POLARS_IMPORT_INTERVAL_AS_STRUCT = "1" },
+  }, vim.schedule_wrap(cb))
 end
 
 -- ── header float ────────────────────────────────────────────────────────────
@@ -847,10 +999,7 @@ end
 local function fetch(buf, view, a, n, j1, j2, steps)
   local token = {}
   view.token, view.loading = token, true
-  local names = {}
-  for j = j1, j2 do
-    names[#names + 1] = view.cols[j].name
-  end
+  local cols = vim.list_slice(view.cols, j1, j2)
   local function live()
     return views[buf] == view and view.token == token and api.nvim_buf_is_valid(buf)
   end
@@ -866,33 +1015,31 @@ local function fetch(buf, view, a, n, j1, j2, steps)
       vim.notify("replstudio: could not read more rows\n" .. vim.trim(err), vim.log.levels.WARN)
     end
   end
-  vim.system(duckdb(M._tile_sql(view.path, names, n, a - 1)), { text = true }, function(r)
-    vim.schedule(function()
-      if not live() then
-        return
+  polars(M._tile_sql(view.path, cols, n, a - 1), function(r)
+    if not live() then
+      return
+    end
+    local lines = r.code == 0 and split_lines(r.stdout or "") or {}
+    if #lines == 0 then
+      -- polars failed, or the file changed under us.
+      return fail(r.code ~= 0 and (r.stderr or "") or nil)
+    end
+    local rows = {}
+    sliced(#lines, function(i)
+      rows[i] = M._row(lines[i], cols)
+    end, live, function()
+      if steps.first and steps.first(rows) == false then
+        return fail()
       end
-      local records = r.code == 0 and split_records(r.stdout or "") or {}
-      if #records == 0 then
-        -- duckdb failed, or the file changed under us.
-        return fail(r.code ~= 0 and (r.stderr or "") or nil)
+      if not steps.each then
+        return finish(rows)
       end
-      local rows = {}
-      sliced(#records, function(i)
-        rows[i] = split(records[i], "\31")
+      sliced(#rows, function(i)
+        steps.each(i, rows[i])
       end, live, function()
-        if steps.first and steps.first(rows) == false then
-          return fail()
-        end
-        if not steps.each then
-          return finish(rows)
-        end
-        sliced(#rows, function(i)
-          steps.each(i, rows[i])
-        end, live, function()
-          finish(rows)
-        end, fail)
+        finish(rows)
       end, fail)
-    end)
+    end, fail)
   end)
 end
 
@@ -1181,14 +1328,13 @@ local function show_cell(view)
     end
     vim.lsp.util.open_floating_preview(lines, "", { border = "rounded", max_width = 100, focus_id = "replstudio_cell" })
   end
-  if not (v and v ~= NULL and vim.fn.strchars(v) >= CELL_CHARS) then
+  if not (v and v ~= NULL and (col.read == "bytes" or vim.fn.strchars(v) >= CELL_CHARS)) then
     return show(v)
   end
   -- The cell was cut on reading: get the whole value.
-  vim.system(duckdb(M._tile_sql(view.path, { col.name }, 1, r - 1, true)), { text = true }, function(res)
-    vim.schedule(function()
-      show(res.code == 0 and (res.stdout or ""):gsub("\30$", "") or v)
-    end)
+  polars(M._tile_sql(view.path, { col }, 1, r - 1, true), function(res)
+    local ok, whole = pcall(M._row, vim.trim(res.stdout or ""), { col }, true)
+    show(res.code == 0 and ok and whole[1] or v)
   end)
 end
 
@@ -1511,20 +1657,56 @@ function M.open(buf)
   })
   bo.filetype = "parquet"
 
-  if vim.fn.executable("duckdb") == 0 then
-    return fail(buf, { "  The parquet viewer needs the duckdb CLI:", "", "    brew install duckdb" })
+  if vim.fn.executable("polars") == 0 then
+    return fail(buf, { "  The parquet viewer needs the Polars CLI:", "", "    uv tool install polars-cli" })
   end
   set_lines(buf, { "  Reading " .. vim.fn.fnamemodify(path, ":t") .. " …" })
 
-  vim.system(duckdb(M._sql(path, config.parquet.rows)), { text = true }, function(r)
-    vim.schedule(function()
-      if not api.nvim_buf_is_valid(buf) or views[buf] ~= view then
+  local function live()
+    return api.nvim_buf_is_valid(buf) and views[buf] == view
+  end
+  ---@param r vim.SystemCompleted
+  local function failed(r)
+    if r.code == 2 then -- the command line was not understood
+      return fail(buf, {
+        "  This polars is not Polars CLI 0.10 or newer:",
+        "",
+        "    " .. vim.fn.exepath("polars"),
+        "",
+        "  Install or update it with:",
+        "",
+        "    uv tool install --upgrade polars-cli",
+      })
+    end
+    local msg = vim.split(vim.trim(r.stderr ~= "" and r.stderr or "polars returned no result"), "\n")
+    return fail(buf, vim.list_extend({ "  polars could not read this file:", "" }, msg))
+  end
+  polars(M._schema_sql(path), function(r)
+    if not live() then
+      return
+    end
+    local res = r.code == 0 and M._schema(r.stdout or "")
+    if not res then
+      return failed(r)
+    end
+    if res.total == 0 or #res.cols == 0 then
+      return render(buf, res)
+    end
+    local cols = vim.list_slice(res.cols, 1, OPEN_COLS)
+    polars(M._tile_sql(path, cols, M._chunk(#res.cols), 0), function(r2)
+      if not live() then
         return
       end
-      local res = r.code == 0 and M._parse(r.stdout or "")
-      if not res then
-        local msg = vim.split(vim.trim(r.stderr ~= "" and r.stderr or "duckdb returned no result"), "\n")
-        return fail(buf, vim.list_extend({ "  duckdb could not read this file:", "" }, msg))
+      if r2.code ~= 0 then
+        return failed(r2)
+      end
+      local ok, err = pcall(function()
+        for i, line in ipairs(split_lines(r2.stdout or "")) do
+          res.rows[i] = M._row(line, cols)
+        end
+      end)
+      if not ok then
+        return fail(buf, { "  Could not read the output of polars:", "", "  " .. tostring(err) })
       end
       render(buf, res)
     end)

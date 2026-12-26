@@ -23,7 +23,7 @@ replstudio.nvim brings that quick, setup-free loop into Neovim. It is Vim, exten
 - Neovim ≥ 0.11, Treesitter parsers for `r` and `python`
 - [snacks.nvim](https://github.com/folke/snacks.nvim) (ships with LazyVim)
 - A terminal with kitty graphics (Ghostty, kitty, WezTerm). Under tmux: `set -g allow-passthrough on`
-- Optional: `ragg` for R plots, [`duckdb`](https://duckdb.org) for parquet
+- Optional: `ragg` for R plots, the [Polars CLI](https://github.com/pola-rs/polars/tree/main/crates/polars-cli) ≥ 0.10 for parquet (`uv tool install polars-cli`)
 
 ## Install (lazy.nvim)
 
